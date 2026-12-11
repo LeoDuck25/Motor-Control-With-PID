@@ -14,6 +14,8 @@
 #include "esp_pm.h"
 #include "esp_timer.h"
 
+#include "pid.h"
+
 static const char *TAG = "PULSE COUNTER";
 static const char *TAG1 = "MOTOR CONTROLLER";
 
@@ -85,36 +87,51 @@ void control_task(void *pvParameters) {
     gpio_set_direction(TIMING_GPIO, GPIO_MODE_OUTPUT);
     int pin_state = 0;
 
+    pid_t motor_pid = {
+        .kp = 4.0f,
+        .ki = 15.0f,
+        .kd = 0.05f,
+        .integral = 0.0f,
+        .prev_measurement = 0.0f,
+        .out_min = -PWM_MAX,
+        .out_max =  PWM_MAX,
+    };
+
     TickType_t xLastWakeTime = xTaskGetTickCount();
     int prev_count = 0;
     const float dt = CONTROL_PERIOD_MS / 1000.0f;
+    float setpoint_rpm = 100.0f;
 
     while (1) {
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(CONTROL_PERIOD_MS));
 
-        // Toggle GPIO at the start of every cycle for the logic analyzer
         pin_state = !pin_state;
         gpio_set_level(TIMING_GPIO, pin_state);
 
+        // 1. Measure
         int count = 0;
         ESP_ERROR_CHECK(pcnt_unit_get_count(pcnt_unit, &count));
         int delta = count - prev_count;
         prev_count = count;
 
-        // Clear periodically or handle wrap-around if spinning fast for a long time
         if (count > 20000 || count < -20000) {
             pcnt_unit_clear_count(pcnt_unit);
             prev_count = 0;
         }
 
+        float speed_rpm = ((float)delta / (PPR * 4.0f * GEAR_RATIO)) * (60.0f / dt);
+
+        // 2. Compute PID & Actuate
+        float duty = pid_update(&motor_pid, setpoint_rpm, speed_rpm, dt);
+        motor_set((int)duty);
+
+        // 3. Log real telemetry
         telemetry_struct telemetry = {
             .time     = esp_timer_get_time() / 1e6f,
-            .setpoint = 0.0f,
-            .speed    = ((float)delta / (PPR * 4.0f * GEAR_RATIO)) * (60.0f / dt),
-            .duty     = 0.0f
+            .setpoint = setpoint_rpm,
+            .speed    = speed_rpm,
+            .duty     = duty,
         };
-
-        // Don't block the control loop if the queue is full (0 ticks wait)
         xQueueSend(xTelemetryQueue, &telemetry, 0);
     }
 }
